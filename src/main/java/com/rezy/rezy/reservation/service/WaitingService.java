@@ -134,6 +134,37 @@ public class WaitingService {
         return ReservationResponse.from(reservation);
     }
 
+    // 줄서기 취소 - 대기 중이든(WAITING) 자리를 받았든(OFFERED) 본인 번호표를 뺀다
+    // 뒤 순번은 조회 시 countAhead 가 다시 세므로 별도 처리 필요X
+    @Transactional
+    public void leaveLine(String userId, String waitingId) {
+
+        WaitingEntry entry = waitingEntryRepository.findById(waitingId)
+                .orElseThrow(() -> new NotFoundException("존재하지 않는 대기입니다."));
+
+        if (!entry.getUser().getUserId().equals(userId)) {
+            throw new IllegalStateException("본인의 대기만 취소할 수 있습니다.");
+        }
+
+        // 줄을 건드리므로 버킷 행부터 잠근다 (확정·만료와 같은 순서 → 데드락 방지)
+        // 잠그는 사이 WAITING→OFFERED 로 변경됐을 수 있어, 상태 판정은 잠근 뒤 조건부 쿼리로 한다
+        SlotCapacity capacity = lockCapacity(entry.getCapacity().getSlotCapacityId());
+
+        // 아직 줄만 서 있었으면(WAITING) 자리를 안 받았으니 그냥 뺀다 (재고 변화 없음)
+        if (waitingEntryRepository.cancelWaiting(waitingId) == 1) {
+            return;
+        }
+
+        // 이미 자리를 받은 뒤였으면(OFFERED) 그 자리를 포기 → 다음 대기자에게 넘기거나, 줄이 비었으면 공용 재고로
+        if (waitingEntryRepository.cancelOffer(waitingId) == 1) {
+            handOver(capacity);
+            return;
+        }
+
+        // 둘 다 0 - 이미 확정/만료/취소된 대기
+        throw new IllegalStateException("취소할 수 없는 대기입니다. 이미 종료된 상태입니다.");
+    }
+
     // 동시 취소 2건이 같은 1번을 깨우지 않도록, 줄을 보는 동안만 버킷 행을 잠근다
     private SlotCapacity lockCapacity(String capacityId) {
         return slotCapacityRepository.findByIdForUpdate(capacityId)

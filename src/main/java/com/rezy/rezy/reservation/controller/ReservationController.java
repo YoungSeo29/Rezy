@@ -62,6 +62,17 @@ public class ReservationController {
         return ResponseEntity.ok(waitingService.getMyWaitings(authentication.getName()));
     }
 
+    // 줄서기 취소 - 대기 중인 내 번호표를 뺀다 (뒤 순번은 자동으로 당겨짐)
+    @DeleteMapping("/waitings/{waitingId}")
+    public ResponseEntity<Void> leaveLine(
+            Authentication authentication,
+            @PathVariable String waitingId
+    ) {
+        waitingService.leaveLine(authentication.getName(), waitingId);
+
+        return ResponseEntity.noContent().build();
+    }
+
     // 예약 취소
     @DeleteMapping("/{reservationId}")
     public ResponseEntity<Void> cancelReservation(

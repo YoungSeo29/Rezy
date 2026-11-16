@@ -52,6 +52,24 @@ public interface WaitingEntryRepository extends JpaRepository<WaitingEntry, Stri
             "and w.offerExpiresAt > :now")
     int confirmOffer(@Param("id") String id, @Param("now") LocalDateTime now);
 
+    // 줄서기 취소(대기 중) - WAITING 일 때만. 버킷 락을 쥔 뒤 상태를 다시 확인해 원자적으로 끝냄
+    // 잠그는 사이 OFFERED 로 승급됐으면 0건 → OFFERED 취소는 cancelOffer 가 맡는다
+    @Modifying
+    @Query("update WaitingEntry w set w.status = com.rezy.rezy.reservation.domain.WaitingStatus.CANCELLED, " +
+            "w.activeCapacityId = null " +
+            "where w.waitingId = :id " +
+            "and w.status = com.rezy.rezy.reservation.domain.WaitingStatus.WAITING")
+    int cancelWaiting(@Param("id") String id);
+
+    // 줄서기 취소(자리 받은 뒤) - OFFERED 일 때만. 넘겨받은 자리를 포기하는 것이므로
+    // 호출 측이 이어서 handOver 로 다음 대기자에게 넘기거나 공용 재고로 돌려야 한다
+    @Modifying
+    @Query("update WaitingEntry w set w.status = com.rezy.rezy.reservation.domain.WaitingStatus.CANCELLED, " +
+            "w.activeCapacityId = null " +
+            "where w.waitingId = :id " +
+            "and w.status = com.rezy.rezy.reservation.domain.WaitingStatus.OFFERED")
+    int cancelOffer(@Param("id") String id);
+
     // 만료 - 확정과 조건이 겹치지 않으므로 둘 중 하나만 1건이 된다
     @Modifying
     @Query("update WaitingEntry w set w.status = com.rezy.rezy.reservation.domain.WaitingStatus.EXPIRED, " +
