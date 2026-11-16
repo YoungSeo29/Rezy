@@ -401,10 +401,106 @@ class WaitingQueueTest extends IntegrationTestSupport {
         assertThat(after.getNextNumber()).isEqualTo(3);
     }
 
+    @Test
+    @DisplayName("줄서기 취소 - 내가 빠지면 뒷사람 순번이 하나씩 당겨진다")
+    void leaveLine_movesEveryoneUp() {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(4);
+        reserve(users.get(0), capacityId);                                                   // RESERVED
+        String firstWaiting = reserve(users.get(1), capacityId).getWaiting().getWaitingId(); // 1번
+        reserve(users.get(2), capacityId);                                                   // 2번
+        reserve(users.get(3), capacityId);                                                   // 3번
+
+        assertThat(myNumber(users.get(3))).isEqualTo(3);
+
+        // 1번이 줄서기 취소 → 2번·3번이 한 칸씩 당겨진다
+        waitingService.leaveLine(users.get(1).getUserId(), firstWaiting);
+
+        assertThat(waiting(firstWaiting).getStatus()).isEqualTo(WaitingStatus.CANCELLED);
+        assertThat(myNumber(users.get(2))).isEqualTo(1);
+        assertThat(myNumber(users.get(3))).isEqualTo(2);
+        assertThat(stock(capacityId)).isEqualTo("0");   // 대기만 뺐을 뿐 재고는 그대로
+    }
+
+    @Test
+    @DisplayName("줄서기 취소 - 남의 번호표는 취소할 수 없다")
+    void leaveLine_onlyOwner() {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(2);
+        reserve(users.get(0), capacityId);
+        String myWaiting = reserve(users.get(1), capacityId).getWaiting().getWaitingId();
+
+        assertThatThrownBy(() -> waitingService.leaveLine(users.get(0).getUserId(), myWaiting))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("본인의 대기만 취소할 수 있습니다.");
+
+        assertThat(waiting(myWaiting).getStatus()).isEqualTo(WaitingStatus.WAITING);
+    }
+
+    @Test
+    @DisplayName("줄서기 취소 - 자리를 받은(OFFERED) 상태에서 취소하면 다음 대기자에게 넘어간다")
+    void leaveLine_offeredPassesToNext() {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(3);
+        String reservationId = reserve(users.get(0), capacityId).getReservation().getReservationId();
+        String firstWaiting  = reserve(users.get(1), capacityId).getWaiting().getWaitingId();
+        String secondWaiting = reserve(users.get(2), capacityId).getWaiting().getWaitingId();
+        reservationService.cancelReservation(users.get(0).getUserId(), reservationId);   // users[1] → OFFERED
+
+        waitingService.leaveLine(users.get(1).getUserId(), firstWaiting);
+
+        assertThat(waiting(firstWaiting).getStatus()).isEqualTo(WaitingStatus.CANCELLED);
+        assertThat(waiting(secondWaiting).getStatus()).isEqualTo(WaitingStatus.OFFERED);   // 자리가 다음 사람에게
+        assertThat(stock(capacityId)).isEqualTo("0");                                       // 공용 재고로 새지 않는다
+    }
+
+    @Test
+    @DisplayName("줄서기 취소 - OFFERED 인데 뒤에 줄이 없으면 받았던 자리를 공용 재고로 돌려준다")
+    void leaveLine_offeredEmptyLine_releasesStock() {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(2);
+        String reservationId = reserve(users.get(0), capacityId).getReservation().getReservationId();
+        String waitingId = reserve(users.get(1), capacityId).getWaiting().getWaitingId();
+        reservationService.cancelReservation(users.get(0).getUserId(), reservationId);   // users[1] → OFFERED
+
+        waitingService.leaveLine(users.get(1).getUserId(), waitingId);
+
+        assertThat(waiting(waitingId).getStatus()).isEqualTo(WaitingStatus.CANCELLED);
+        assertThat(stock(capacityId)).isEqualTo("1");   // 받은 자리를 포기 → 공용 재고로
+    }
+
+    @Test
+    @DisplayName("취소 누르는 찰나에 내가 OFFERED 로 승급돼도, 어느 순서든 자리는 다음 사람에게 수렴한다")
+    void leaveLine_racesWithPromotion() throws InterruptedException {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(3);
+        String reservationId = reserve(users.get(0), capacityId).getReservation().getReservationId();
+        String myWaiting = reserve(users.get(1), capacityId).getWaiting().getWaitingId();   // 1번(나)
+        reserve(users.get(2), capacityId);                                                  // 2번
+
+        // 내가 줄서기 취소를 누르는 순간, 확정 예약이 취소되어 나를 OFFERED 로 승급시키려 한다
+        Queue<Throwable> failures = runTogether(
+                () -> reservationService.cancelReservation(users.get(0).getUserId(), reservationId),
+                () -> waitingService.leaveLine(users.get(1).getUserId(), myWaiting));
+
+        assertThat(failures).isEmpty();
+        // 어느 순서로 풀리든 결과는 하나로 수렴한다: 나는 CANCELLED, 자리는 2번(OFFERED) 하나, 재고 0 (증발·중복 없음)
+        assertThat(waiting(myWaiting).getStatus()).isEqualTo(WaitingStatus.CANCELLED);
+        assertThat(waitingEntryRepository.findAll())
+                .filteredOn(w -> w.getStatus() == WaitingStatus.OFFERED)
+                .hasSize(1);
+        assertThat(stock(capacityId)).isEqualTo("0");
+    }
+
     // ---------- 헬퍼 ----------
 
     private ReserveResponse reserve(User user, String capacityId) {
         return reservationService.reserve(user.getUserId(), request(capacityId));
+    }
+
+    // 조회 시점의 내 대기 번호 (활성 줄 1개 가정)
+    private long myNumber(User user) {
+        return waitingService.getMyWaitings(user.getUserId()).get(0).getWaitingNumber();
     }
 
     private WaitingEntry waiting(String waitingId) {
