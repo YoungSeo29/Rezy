@@ -492,6 +492,47 @@ class WaitingQueueTest extends IntegrationTestSupport {
         assertThat(stock(capacityId)).isEqualTo("0");
     }
 
+    @Test
+    @DisplayName("줄서기 취소와 예약 취소가 동시에 일어나도, 뒤에 대기자가 없으면 자리는 재고로 돌아간다")
+    void leaveLine_racesWithPromotion_emptyLine_releasesStock() throws InterruptedException {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(2);
+        String reservationId = reserve(users.get(0), capacityId).getReservation().getReservationId();
+        String myWaiting = reserve(users.get(1), capacityId).getWaiting().getWaitingId();   // 1번(나), 뒤엔 아무도 없음
+
+        Queue<Throwable> failures = runTogether(
+                () -> reservationService.cancelReservation(users.get(0).getUserId(), reservationId),
+                () -> waitingService.leaveLine(users.get(1).getUserId(), myWaiting));
+
+        assertThat(failures).isEmpty();
+        // 넘길 사람이 없으니 자리는 재고로 돌아가야 한다: 나는 CANCELLED, OFFERED 없음, 재고 1 (자리가 사라지지 않음)
+        assertThat(waiting(myWaiting).getStatus()).isEqualTo(WaitingStatus.CANCELLED);
+        assertThat(waitingEntryRepository.findAll())
+                .noneMatch(w -> w.getStatus() == WaitingStatus.OFFERED);
+        assertThat(stock(capacityId)).isEqualTo("1");
+    }
+
+    @Test
+    @DisplayName("줄서기를 취소한 사람은 같은 슬롯에 다시 줄을 설 수 있다")
+    void leaveLine_canRejoinSameSlot() {
+        String capacityId = saveSlot(saveStore(), tomorrowAt(19), 1);
+        List<User> users = saveUsers(2);
+        reserve(users.get(0), capacityId);                                              // 만석
+        User me = users.get(1);
+        String firstTicket = reserve(me, capacityId).getWaiting().getWaitingId();       // 1번으로 줄섬
+
+        waitingService.leaveLine(me.getUserId(), firstTicket);
+        assertThat(waiting(firstTicket).getStatus()).isEqualTo(WaitingStatus.CANCELLED);
+
+        // 취소 시 active_capacity_id 를 NULL 로 비워 유니크에서 빠지므로 재입장이 된다
+        ReserveResponse again = reserve(me, capacityId);
+
+        assertThat(again.getResult()).isEqualTo("WAITING");
+        assertThat(again.getWaiting().getWaitingId()).isNotEqualTo(firstTicket);        // 새 번호표
+        assertThat(waitingEntryRepository.findActiveByUser(me.getUserId(),
+                List.of(WaitingStatus.WAITING, WaitingStatus.OFFERED))).hasSize(1);     // 활성 번호표는 한 장
+    }
+
     // ---------- 헬퍼 ----------
 
     private ReserveResponse reserve(User user, String capacityId) {
