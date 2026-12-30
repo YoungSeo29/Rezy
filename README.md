@@ -151,7 +151,7 @@ ReservationSlot (시간대)
 **원인** 키 복구 로직이 `slot_capacities.remaining_teams` 를 읽고 있었다.
 이 컬럼은 락을 피하려고 **예약 시 갱신하지 않기로 한 값**이라 항상 총정원이다.
 
-**해결** 팔린 자리 수의 유일한 근거를 `reservations` 의 CONFIRMED 행 수로 고정
+**해결** 잡힌 자리 수의 유일한 근거를 `reservations` 의 CONFIRMED 행 수 + 대기 1번에게 넘긴 OFFERED 행 수로 고정
 
 - `set` 이 아니라 `setIfAbsent` — 두 요청이 동시에 복구를 시도할 때
   나중 요청이 앞선 요청의 `DECR` 을 덮어쓰는 것을 막는다
@@ -168,7 +168,7 @@ ReservationSlot (시간대)
 
 | 설계 | 이유 |
 |---|---|
-| 기준값 = `총정원 - CONFIRMED` | `remaining_teams` 는 신뢰하지 않는다 |
+| 기준값 = `총정원 - CONFIRMED - OFFERED` | `remaining_teams` 는 신뢰하지 않는다 |
 | **같은 불일치가 2주기 연속일 때만 보정** | 진행 중인 예약 때문에 생긴 일시적 착시를 배제 |
 | **Lua CAS 로 교체** | 읽은 값 그대로일 때만 쓴다. 그 사이 예약이 끼면 실패시키고 다음 주기로 미룬다 |
 | 트랜잭션을 걸지 않음 | 커넥션 풀을 API와 공유하므로 오래 쥐지 않는다 |
@@ -193,7 +193,7 @@ Redis 다운 → 명령이 60초간 안 끝남 → 트랜잭션 안에서 DB 커
 | 단계 | 내용 |
 |---|---|
 | 타임아웃 | `timeout: 300ms` / `connect-timeout: 300ms` — 60초를 0.3초로 |
-| 조회 | Redis 실패 시 DB 폴백 (`총정원 - CONFIRMED`) |
+| 조회 | Redis 실패 시 DB 폴백 (`총정원 - CONFIRMED - OFFERED`) |
 | 예약 | **폴백하지 않고 503 + `Retry-After`** |
 
 예약을 폴백하지 않는 이유 — 재고 차감의 원자성은 `DECR` 에만 있다.

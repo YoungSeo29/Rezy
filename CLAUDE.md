@@ -12,11 +12,12 @@
 - ReservationController, StoreService, StockReconciliationBatch, StockReconciliationBatchTest
 
 - 주석은 한국어로 짧게, "왜 이렇게 했는지"만 쓴다
-- 예외 : 대상 없음·잘못된 입력은 IllegalArgumentException, 규칙 위반은 IllegalStateException (한국어 메시지)
+- 예외 : 대상 없음은 NotFoundException(404), 잘못된 입력은 IllegalArgumentException, 규칙 위반은 IllegalStateException (한국어 메시지)
 
 ## 환경변수
 `.env` + spring-dotenv 로 주입한다.
 `application-local.yml` 같은 프로파일 yml을 만들지 마라.
+`.env` 내용은 읽지 마라. 키 이름이 필요하면 사용자에게 묻는다.
 
 Spring Boot 4.x 로 올리지 마라. spring-dotenv가 동작하지 않아
 `Driver claims to not accept jdbcUrl, ${DB_URL}` 로 터진다.
@@ -32,6 +33,8 @@ Spring Boot BOM이 고정하는 버전은 최신 Docker Engine과 프로토콜�
 - 연관관계는 `FetchType.LAZY` 고정.
 - 예약 하루 1건 제한은 `(user_id, active_date)` 유니크 제약으로 구현.
   취소 시 `active_date`를 NULL로 만든다 (MariaDB는 NULL 중복을 허용).
+- 동시 요청으로 중복될 수 있는 규칙은 앱 검사 + 유니크 제약 둘 다 둔다.
+  `saveAndFlush`로 위반을 즉시 드러내 `IllegalStateException`으로 바꾼다. (커밋까지 미루면 변환 못 함)
 
 ## 재고 관리 — 가장 중요한 영역
 
@@ -42,9 +45,14 @@ Spring Boot BOM이 고정하는 버전은 최신 Docker Engine과 프로토콜�
 - 롤백 보상은 `afterCompletion(STATUS_ROLLED_BACK)`.
   `afterCommit`은 커밋 실패를 못 잡으므로 쓰지 마라.
 - 취소 시 복구는 `afterCommit`. (취소는 커밋 성공 후에만 복구해야 한다)
+- 취소된 자리는 대기 1번이 있으면 OFFERED로 넘기고 INCR 하지 않는다. 줄이 비었을 때만 INCR. 둘 다 하지 마라.
+- 키가 없으면 INCR 하지 마라. 없는 키에 INCR 하면 "1"이 새로 생겨 재고가 틀어진다.
+- 동시 취소·확정은 비관적 락(`findByIdForUpdate`, `findLineForUpdate`)을 유지한다. 빼면 같은 자리를 두 번 푼다.
+- 마감됐거나 지난 슬롯에서는 승급·확정·취소를 막는다.
 
 ### 정답의 기준
-팔린 자리 수의 유일한 근거는 **`reservations` 테이블의 CONFIRMED 행 수**다.
+잡힌 자리 수의 유일한 근거는 **`reservations`의 CONFIRMED 행 수 + `waiting_entry`의 OFFERED 행 수**다.
+OFFERED는 대기 1번에게 넘겨둔 자리라 Redis 재고에도, CONFIRMED에도 없다.
 
 - `slot_capacities.total_teams` — 변하지 않는 설정값. 참조만 한다.
 - `slot_capacities.remaining_teams` — **신뢰하지 마라.**
@@ -53,7 +61,8 @@ Spring Boot BOM이 고정하는 버전은 최신 Docker Engine과 프로토콜�
   오버부킹이 발생한다. (실제로 발생했던 버그)
 
 ### Redis 키 복구
-`loadStockIfAbsent`는 반드시 `total_teams - CONFIRMED 예약 수`로 계산한다.
+`loadStockIfAbsent`와 `StockReconciliationBatch`는 반드시 `total_teams - CONFIRMED - OFFERED`로 계산한다.
+OFFERED를 빼지 않으면 넘겨둔 자리가 공용 재고로 풀려 오버부킹이 난다.
 `remaining_teams`를 읽도록 되돌리지 마라.
 
 `set`이 아니라 `setIfAbsent`를 쓴다. 동시에 두 요청이 복구를 시도할 때
