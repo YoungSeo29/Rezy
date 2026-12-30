@@ -48,3 +48,5 @@ src/test/java/com/rezy/rezy/loadtest/
 ### 부하·장애 테스트 산출물 ###
 loadtest/chaos/tokens-chaos.json
 loadtest/tokens.json
+
+.omc/
